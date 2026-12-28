@@ -66,7 +66,7 @@ final class FloatingMonitor {
                         return super.dispatchTouchEvent(e);
                     }
                 };
-        badge = ui.text("—", 17, Ui.MINT, true);
+        badge = ui.text(service.fps(), 17, Ui.MINT, true);
         badge.setGravity(Gravity.CENTER);
         // Exclude the badge only: swiping it away from an edge must not trigger Back.
         badge.addOnLayoutChangeListener(
@@ -267,8 +267,9 @@ final class FloatingMonitor {
     }
 
     void render() {
-        badge.setText(service.fps());
-        badge.setContentDescription(service.label + "，" + service.fps() + " FPS，点按展开");
+        String fps = service.fps();
+        if (!fps.contentEquals(badge.getText())) badge.setText(fps);
+        badge.setContentDescription(service.label + "，" + fps + " FPS，点按展开");
         String action = service.recording() ? "保存录制" : "开始录制";
         if (!action.contentEquals(record.getText())) {
             record.setText(action);
@@ -276,7 +277,7 @@ final class FloatingMonitor {
         }
         if (!expanded) return;
         title.setText(service.label);
-        value.setText(service.fps() + " FPS");
+        value.setText(fps + " FPS");
         mode.setText(service.following ? "锁定应用" : "恢复跟随");
         chart.show(service.live, "等待采样");
     }

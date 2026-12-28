@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("s", 0);
         LinearLayout page = ui.screen(this, true, 1060), header = ui.box(true);
         ImageView mark = ui.icon(R.drawable.pulse, Ui.WHITE, "帧率计", null);
-        mark.setBackground(ui.bg(Ui.BLUE, 14));
+        mark.setBackground(ui.bg(getColor(R.color.brand_blue), 14));
         ui.pad(mark, 8, 8);
         header.addView(mark, ui.dp(42), ui.dp(42));
         ui.flex(header, ui.text("帧率计", 25, ui.ink, true), WRAP_CONTENT, 12);

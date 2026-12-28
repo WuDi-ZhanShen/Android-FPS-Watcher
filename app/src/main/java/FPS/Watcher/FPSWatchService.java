@@ -39,6 +39,8 @@ public class FPSWatchService extends Service {
     private int writes;
     String target, label = "等待前台应用";
     FpsSeries live = new FpsSeries();
+    // Keep the readout across target changes, never the previous app's chart samples.
+    private String lastFps = "—";
     boolean following, waiting;
     private String launcher;
 
@@ -51,7 +53,7 @@ public class FPSWatchService extends Service {
     }
 
     String fps() {
-        return live.size() == 0 ? "—" : String.valueOf(Math.round(live.last().fps));
+        return lastFps;
     }
 
     private static void notifyUi() {
@@ -90,6 +92,7 @@ public class FPSWatchService extends Service {
                                         || value < 0) return;
                                 if (waiting) return;
                                 live.addLive(now - started, value);
+                                lastFps = String.valueOf(Math.round(live.last().fps));
                                 if (recording() && now >= recordStart)
                                     record.add(now - recordStart, value);
                                 render();
