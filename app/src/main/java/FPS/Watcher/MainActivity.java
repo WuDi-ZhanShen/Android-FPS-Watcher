@@ -1,551 +1,337 @@
 package FPS.Watcher;
 
-import static FPS.Watcher.StartWatchTileService.isFPSWatchServiceRunning;
+import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
-import android.Manifest;
-import android.animation.LayoutTransition;
-import android.animation.ObjectAnimator;
-import android.app.Activity;
-import android.app.AlertDialog;
-import android.app.NotificationManager;
-import android.content.BroadcastReceiver;
-import android.content.ClipData;
-import android.content.ClipboardManager;
-import android.content.Context;
-import android.content.Intent;
-import android.content.IntentFilter;
-import android.content.SharedPreferences;
+import android.app.*;
+import android.content.*;
 import android.content.pm.PackageManager;
-import android.content.res.Configuration;
-import android.graphics.Color;
-import android.graphics.drawable.ShapeDrawable;
-import android.graphics.drawable.shapes.RoundRectShape;
-import android.net.Uri;
-import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
+import android.os.*;
 import android.provider.Settings;
-import android.view.KeyEvent;
-import android.view.View;
-import android.view.Window;
-import android.view.WindowManager;
-import android.widget.Button;
-import android.widget.EditText;
-import android.widget.LinearLayout;
-import android.widget.SeekBar;
-import android.widget.Switch;
-import android.widget.TextView;
-import android.widget.Toast;
-
-import java.io.DataOutputStream;
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipFile;
+import android.view.*;
+import android.widget.*;
 
 import rikka.shizuku.Shizuku;
 
+import java.io.*;
+
 public class MainActivity extends Activity {
-    private boolean isPermissionResultListenerRegistered = false;
-    private final BroadcastReceiver mContentProviderBroadcastReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
+    private Ui ui;
+    private SharedPreferences prefs;
+    private TextView state, target, fps, avg, start, record, mode, dockStatus;
+    private LinearLayout recent;
+    private LineChartView chart;
+    private final FpsSeries idle = new FpsSeries();
+    private final Runnable observer = this::render, refreshHistory = this::recent;
+    private boolean waitingForPermission, pendingRecord, listening;
+    private final BroadcastReceiver activated =
+            new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, Intent i) {
+                    render();
+                }
+            };
+    private final Shizuku.OnRequestPermissionResultListener permission =
+            (code, result) -> {
+                if (result == PackageManager.PERMISSION_GRANTED) launchShell(true);
+                else toast("未获得 Shizuku 授权");
+            };
 
-            Toast.makeText(context, R.string.activate_success, Toast.LENGTH_SHORT).show();
-            Handler handler = new Handler(Looper.getMainLooper());
-            // 主线程更新 UI
-            handler.post(MainActivity.this::setButtonEnabled);
+    @Override
+    protected void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        ui = new Ui(this);
+        prefs = getSharedPreferences("s", 0);
+        LinearLayout page = ui.screen(this, true, 1060), header = ui.box(true);
+        ImageView mark = ui.icon(R.drawable.pulse, Ui.WHITE, "帧率计", null);
+        mark.setBackground(ui.bg(Ui.BLUE, 14));
+        ui.pad(mark, 8, 8);
+        header.addView(mark, ui.dp(42), ui.dp(42));
+        ui.flex(header, ui.text("帧率计", 25, ui.ink, true), WRAP_CONTENT, 12);
+        header.addView(
+                ui.icon(R.drawable.clock, ui.ink, "历史记录", v -> history()), ui.dp(44), ui.dp(44));
+        header.addView(new Space(this), ui.dp(10), 1);
+        header.addView(
+                ui.icon(R.drawable.sliders, ui.ink, "设置", v -> settings()), ui.dp(44), ui.dp(44));
+        ui.add(page, header, WRAP_CONTENT, 0);
+
+        LinearLayout panel = ui.card(Ui.PANEL), row = ui.box(true);
+        state = ui.text("", 13, Ui.MINT, true);
+        row.addView(state);
+        target = ui.text("", 13, Ui.SOFT, false);
+        target.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        target.setSingleLine();
+        target.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        ui.flex(row, target, WRAP_CONTENT, 12);
+        ui.add(panel, row, WRAP_CONTENT, 0);
+        LinearLayout reading = ui.box(true);
+        reading.setBaselineAligned(true);
+        fps = ui.text("—", 52, Ui.WHITE, true);
+        reading.addView(fps);
+        reading.addView(ui.text("  FPS", 16, Ui.MINT, true));
+        avg = ui.text("", 13, Ui.SOFT, false);
+        avg.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        ui.flex(reading, avg, WRAP_CONTENT, 4);
+        ui.add(panel, reading, WRAP_CONTENT, 8);
+        chart = new LineChartView(this, false);
+        ui.add(
+                panel,
+                chart,
+                getResources().getConfiguration().screenWidthDp >= 540 ? 218 : 142,
+                10);
+        LinearLayout actions = ui.box(true);
+        start =
+                ui.button(
+                        "开始监测",
+                        Ui.PANEL,
+                        Ui.MINT,
+                        v -> {
+                            if (FPSWatchService.active != null)
+                                FPSWatchService.active.stopSession();
+                            else launch(false);
+                        });
+        record =
+                ui.button(
+                        "开始录制",
+                        Ui.WHITE,
+                        0xff264059,
+                        v -> {
+                            if (FPSWatchService.active != null)
+                                FPSWatchService.active.toggleRecord();
+                            else launch(true);
+                        });
+        ui.flex(actions, start, 50, 0);
+        ui.flex(actions, record, 50, 10);
+        ui.add(panel, actions, WRAP_CONTENT, 20);
+        LinearLayout[] columns = ui.columns(page, 1.45f);
+        ui.add(columns[0], panel, WRAP_CONTENT, 20);
+        page = columns[1];
+
+        ui.add(page, ui.text("监测选项", 18, ui.ink, true), WRAP_CONTENT, 24);
+        LinearLayout options = ui.card(ui.surface);
+        ui.pad(options, 6, 6);
+        mode = option(options, R.drawable.pulse, "监测目标", v -> chooseMode());
+        dockStatus = option(options, R.drawable.float_box, "悬浮窗", v -> settings());
+        ui.add(page, options, WRAP_CONTENT, 12);
+        LinearLayout section = ui.box(true);
+        ui.flex(section, ui.text("最近录制", 18, ui.ink, true), WRAP_CONTENT, 0);
+        section.addView(ui.button("全部记录  ›", ui.accent, 0, v -> history()));
+        ui.add(page, section, WRAP_CONTENT, 16);
+        recent = ui.box(false);
+        ui.add(page, recent, WRAP_CONTENT, 4);
+        IntentFilter filter = new IntentFilter(MyProvider.ACTION_BINDER_RECEIVED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(activated, filter, RECEIVER_NOT_EXPORTED);
+        else registerReceiver(activated, filter);
+    }
+
+    private TextView option(LinearLayout box, int icon, String title, View.OnClickListener action) {
+        LinearLayout row = ui.box(true);
+        ui.action(row, ui.surface, 16, action);
+        row.addView(ui.icon(icon, ui.accent, title, null), ui.dp(44), ui.dp(44));
+        ui.flex(row, ui.text(title, 15, ui.ink, true), WRAP_CONTENT, 0);
+        TextView detail = ui.text("", 13, ui.muted, false);
+        row.addView(detail);
+        row.addView(ui.icon(R.drawable.chevron, ui.muted, "", null), ui.dp(40), ui.dp(40));
+        ui.add(box, row, 56, 0);
+        return detail;
+    }
+
+    private void history() {
+        startActivity(new Intent(this, ManageRecordActivity.class));
+    }
+
+    private void settings() {
+        startActivity(new Intent(this, SettingsActivity.class));
+    }
+
+    private void recent() {
+        Records.list(
+                this,
+                false,
+                2,
+                rows -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    recent.removeAllViews();
+                    if (rows.isEmpty()) {
+                        TextView hint = ui.text("还没有录制。点「开始录制」即可采集并保存帧率。", 14, ui.muted, false);
+                        hint.setBackground(ui.bg(ui.surface, 18));
+                        ui.pad(hint, 18, 22);
+                        recent.addView(hint);
+                    }
+                    for (Records.Entry e : rows)
+                        ui.add(recent, Records.row(this, ui, e), WRAP_CONTENT, 6);
+                });
+    }
+
+    private void render() {
+        FPSWatchService session = FPSWatchService.active;
+        boolean ready = FPSWatchService.activated(), running = session != null;
+        boolean recording = running && session.recording();
+        boolean follow = running ? session.following : prefs.getBoolean("is_keep", true);
+        state.setText(recording ? "●  录制中" : running ? "●  监测中" : ready ? "●  已就绪" : "○  未激活");
+        state.setTextColor(recording ? Ui.RED : ready ? Ui.MINT : Ui.SOFT);
+        target.setText(running ? session.label : "实时帧率");
+        fps.setText(running ? session.fps() : "—");
+        FpsSeries data = running ? session.live : idle;
+        avg.setText(data.size() == 0 ? "最近 30 秒" : "均值  " + Ui.decimal(data.average()));
+        chart.show(data, running ? "等待应用绘制新帧" : ready ? "开始监测后显示实时曲线" : "激活后即可监测应用帧率");
+        start.setText(running ? "停止监测" : ready ? "开始监测" : "激活帧率计");
+        record.setText(recording ? "保存录制" : "开始录制");
+        record.setTextColor(recording ? 0xffffa7af : Ui.WHITE);
+        record.setEnabled(ready);
+        record.setAlpha(ready ? 1f : .45f);
+        mode.setText(follow ? "跟随前台" : running && session.waiting ? "等待目标应用" : "固定应用");
+        dockStatus.setText(
+                !prefs.getBoolean("enable_float_window", true)
+                        ? "已关闭"
+                        : !Settings.canDrawOverlays(this)
+                                ? "需要授权"
+                                : prefs.getBoolean("snap_edge", true) ? "自动贴边" : "自由拖动");
+    }
+
+    private void chooseMode() {
+        FPSWatchService s = FPSWatchService.active;
+        boolean follow = s != null ? s.following : prefs.getBoolean("is_keep", true);
+        new AlertDialog.Builder(this)
+                .setTitle("监测目标")
+                .setSingleChoiceItems(
+                        new String[] {"跟随前台应用", "固定目标应用"},
+                        follow ? 0 : 1,
+                        (dialog, which) -> {
+                            prefs.edit().putBoolean("is_keep", which == 0).apply();
+                            if (FPSWatchService.active != null
+                                    && FPSWatchService.active.following != (which == 0))
+                                FPSWatchService.active.toggleMode();
+                            dialog.dismiss();
+                            render();
+                            if (which == 1) toast("开始监测后打开目标应用，或在应用内从快捷设置启动");
+                        })
+                .show();
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+    }
+
+    private void launch(boolean withRecord) {
+        if (!FPSWatchService.activated()) {
+            activate();
+            return;
         }
-    };
-
-
-    private final Shizuku.OnRequestPermissionResultListener RL = (requestCode, grantResult) -> check();
-
-
-    //检查Shizuku权限，申请Shizuku权限的函数
-    private void check() {
-
-        if (!isPermissionResultListenerRegistered) {
-            Shizuku.addRequestPermissionResultListener(RL);
-            isPermissionResultListenerRegistered = true;
+        boolean notification = prefs.getBoolean("enable_notification", true);
+        if (notification
+                && !getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            if (Build.VERSION.SDK_INT >= 33 && !waitingForPermission) {
+                pendingRecord = withRecord;
+                waitingForPermission = true;
+                requestPermissions(
+                        new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+            } else
+                startActivity(
+                        new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+            return;
         }
-        boolean b = true, c = false;
-        try {
-            if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED)
-                Shizuku.requestPermission(0);
-            else c = true;
-        } catch (Exception e) {
-            if (checkSelfPermission("moe.shizuku.manager.permission.API_V23") == PackageManager.PERMISSION_GRANTED)
-                c = true;
-            if (e.getClass() == IllegalStateException.class) {
-                b = false;
-                Toast.makeText(this, R.string.shizuku_not_run, Toast.LENGTH_SHORT).show();
-            }
+        if (!notification && !Settings.canDrawOverlays(this)) {
+            settings();
+            toast("请先允许悬浮窗");
+            return;
         }
-        if (b && c) {
-            try {
-                Process p = Shizuku.newProcess(new String[]{"sh"}, null, null);
-                OutputStream out = p.getOutputStream();
-                String cmd = getAppopsCmd() +
-                        getPmCmd() +
-                        "export CLASSPATH=" + getExternalFilesDir(null).getAbsolutePath() + "/classes.dex;" +
-                        "nohup app_process / " + Watch.class.getName() + " > /dev/null 2>&1 &";
-
-                out.write(cmd.getBytes());
-                out.flush();
-                out.close();
-            } catch (IOException ioException) {
-                Toast.makeText(this, R.string.active_failed, Toast.LENGTH_SHORT).show();
-            }
-        }
-
+        Intent i = new Intent(this, FPSWatchService.class);
+        if (withRecord) i.setAction(FPSWatchService.START_RECORD_ACTION);
+        if (notification) startForegroundService(i);
+        else startService(i);
+        if (!prefs.getBoolean("is_keep", true)) toast("打开要固定监测的应用");
     }
 
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
-
-        Window window = getWindow();
-        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-        window.getAttributes().dimAmount = 0.5f;
-        setContentView(R.layout.main);
-
-        window.setNavigationBarContrastEnforced(false);
-        boolean isNight = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_YES) == Configuration.UI_MODE_NIGHT_YES;
-        window.setNavigationBarColor(getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? Color.TRANSPARENT : getColor(isNight ? R.color.bgBlack : R.color.bgWhite));
-        window.setStatusBarColor(Color.TRANSPARENT);
-
-        SharedPreferences sp = getSharedPreferences("s", 0);
-//        if (sp.getBoolean("first", true)) {
-//            new AlertDialog.Builder(this)
-//                    .setTitle(R.string.privacy)
-//                    .setMessage(R.string.privacypolicy)
-//                    .setNegativeButton(R.string.agree, (dialogInterface, i) -> {
-////                        help();
-//                        sp.edit().putBoolean("first", false).apply();
-//                    })
-//                    .setCancelable(false)
-//                    .setPositiveButton(R.string.disagree, (dialogInterface, i) -> finish())
-//                    .show();
-//
-//
-//        }
-
-        setButtonsOnclick(isNight, sp);
-
-        registerReceiver(mContentProviderBroadcastReceiver, new IntentFilter(MyProvider.ACTION_BINDER_RECEIVED), Context.RECEIVER_EXPORTED);
-
-        if (MyProvider.binder != null && MyProvider.binder.pingBinder()) {
-            setButtonEnabled();
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == 1 && results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+            waitingForPermission = false;
+            launch(pendingRecord);
         }
-        super.onCreate(savedInstanceState);
-    }
-
-    private void unzipFiles() {
-        try {
-            // 获取当前 APK 的路径
-            String apkPath = getPackageResourcePath();
-
-            // 构建输出文件路径
-            File outFile = new File(getExternalFilesDir(null), "classes.dex");
-
-
-            // 打开 APK 作为 zip 文件
-            ZipFile zipFile = new ZipFile(apkPath);
-            ZipEntry dexEntry = zipFile.getEntry("classes.dex");
-
-            if (dexEntry == null) {
-                return;
-            }
-
-            // 创建输出流
-            InputStream inputStream = zipFile.getInputStream(dexEntry);
-            FileOutputStream outputStream = new FileOutputStream(outFile);
-
-            byte[] buffer = new byte[4096];
-            int length;
-            while ((length = inputStream.read(buffer)) > 0) {
-                outputStream.write(buffer, 0, length);
-            }
-
-            inputStream.close();
-            outputStream.close();
-            zipFile.close();
-
-        } catch (Exception e) {
-            Toast.makeText(this, R.string.unzip_failed, Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    private void setButtonsOnclick(boolean isNight, SharedPreferences sp) {
-
-        if (getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE) {
-            findViewById(R.id.left).setVisibility(View.VISIBLE);
-            findViewById(R.id.right).setVisibility(View.VISIBLE);
-        }
-        LinearLayout linearLayout = findViewById(R.id.ll);
-
-
-        SeekBar sb = findViewById(R.id.sb);
-        sb.setProgress(sp.getInt("size", 40));
-        EditText eb = findViewById(R.id.eb);
-        eb.setText(String.valueOf(sp.getInt("size", 40)));
-        SeekBar sc = findViewById(R.id.sc);
-        sc.setProgress(sp.getInt("tran", 90));
-        EditText ec = findViewById(R.id.ec);
-        ec.setText(String.valueOf(sp.getInt("tran", 90)));
-        SeekBar sd = findViewById(R.id.sd);
-        sd.setProgress(sp.getInt("corner", 5));
-        EditText ed = findViewById(R.id.ed);
-        ed.setText(String.valueOf(sp.getInt("corner", 5)));
-        SeekBar se = findViewById(R.id.se);
-        se.setProgress(sp.getInt("text_size", 16));
-        EditText ee = findViewById(R.id.ee);
-        ee.setText(String.valueOf(sp.getInt("text_size", 16)));
-
-        Switch switch1 = findViewById(R.id.switch1);
-        switch1.setChecked(!sp.getBoolean("is_keep", true));
-        switch1.setOnCheckedChangeListener((buttonView, isChecked) -> sp.edit().putBoolean("is_keep", !isChecked).apply());
-        TextView textView1 = findViewById(R.id.text1);
-        textView1.setOnClickListener(v -> showIsKeepSwitchHelp());
-
-
-        Switch switch2 = findViewById(R.id.switch2);
-        switch2.setChecked(sp.getBoolean("aspect_change", true));
-        switch2.setOnCheckedChangeListener((buttonView, isChecked) -> sp.edit().putBoolean("aspect_change", isChecked).apply());
-
-        Switch switch3 = findViewById(R.id.switch3);
-        switch3.setChecked(sp.getBoolean("enable_notification", true));
-        switch3.setOnCheckedChangeListener((buttonView, isChecked) -> sp.edit().putBoolean("enable_notification", isChecked).apply());
-        TextView textView3 = findViewById(R.id.text3);
-        textView3.setOnClickListener(v -> showNotificationHelp());
-
-        Switch switch4 = findViewById(R.id.switch4);
-        switch4.setChecked(sp.getBoolean("enable_float_window", true));
-        switch4.setOnCheckedChangeListener((buttonView, isChecked) -> sp.edit().putBoolean("enable_float_window", isChecked).apply());
-        TextView textView4 = findViewById(R.id.text4);
-        textView4.setOnClickListener(v -> showFloatWindowHelp());
-
-        Switch switch5 = findViewById(R.id.switch5);
-        switch5.setChecked(sp.getBoolean("notify_fore_change", false));
-        switch5.setOnCheckedChangeListener((buttonView, isChecked) -> sp.edit().putBoolean("notify_fore_change", isChecked).apply());
-        TextView textView5 = findViewById(R.id.text5);
-        textView5.setOnClickListener(v -> showNotifyForeChangeHelp());
-
-
-        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int i, boolean b) {
-                sp.edit().putInt("size", i).apply();
-                eb.setText(String.valueOf(i));
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
-            }
-        });
-        eb.setOnKeyListener((view, i, keyEvent) -> {
-            if (keyEvent.getKeyCode() == KeyEvent.KEYCODE_ENTER && keyEvent.getAction() == KeyEvent.ACTION_DOWN && eb.getText().length() > 0) {
-                int value = Integer.parseInt(eb.getText().toString());
-                if (value >= 0 && value <= 100) {
-                    sp.edit().putInt("size", value).apply();
-                    sb.setProgress(value);
-                }
-            }
-            return false;
-        });
-
-        sc.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int i, boolean b) {
-                sp.edit().putInt("tran", i).apply();
-                ec.setText(String.valueOf(i));
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {
-
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
-            }
-        });
-        ec.setOnKeyListener((view, i, keyEvent) -> {
-            if (keyEvent.getKeyCode() == KeyEvent.KEYCODE_ENTER && keyEvent.getAction() == KeyEvent.ACTION_DOWN && ec.getText().length() > 0) {
-                int value = Integer.parseInt(ec.getText().toString());
-                if (value >= 0 && value <= 100) {
-                    sp.edit().putInt("tran", value).apply();
-                    sc.setProgress(value);
-                }
-            }
-            return false;
-        });
-
-        sd.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int i, boolean b) {
-                sp.edit().putInt("corner", i).apply();
-                ed.setText(String.valueOf(i));
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {
-
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
-                if (seekBar.getProgress() < 1) {
-                    seekBar.setProgress(1);
-                    Toast.makeText(MainActivity.this, R.string.too_small, Toast.LENGTH_SHORT).show();
-                }
-
-            }
-        });
-        ed.setOnKeyListener((view, i, keyEvent) -> {
-            if (keyEvent.getKeyCode() == KeyEvent.KEYCODE_ENTER && keyEvent.getAction() == KeyEvent.ACTION_DOWN && ed.getText().length() > 0) {
-                int value = Integer.parseInt(ed.getText().toString());
-                if (value >= 0 && value <= 20) {
-                    sp.edit().putInt("corner", value).apply();
-                    sd.setProgress(value);
-                }
-            }
-            return false;
-        });
-
-        se.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int i, boolean b) {
-                sp.edit().putInt("text_size", i).apply();
-                ee.setText(String.valueOf(i));
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {
-
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
-                if (seekBar.getProgress() < 1) {
-                    seekBar.setProgress(1);
-                    Toast.makeText(MainActivity.this, R.string.too_small, Toast.LENGTH_SHORT).show();
-                }
-
-            }
-        });
-        ee.setOnKeyListener((view, i, keyEvent) -> {
-            if (keyEvent.getKeyCode() == KeyEvent.KEYCODE_ENTER && keyEvent.getAction() == KeyEvent.ACTION_DOWN && ee.getText().length() > 0) {
-                int value = Integer.parseInt(ee.getText().toString());
-                if (value >= 0 && value <= 20) {
-                    sp.edit().putInt("text_size", value).apply();
-                    se.setProgress(value);
-                }
-            }
-            return false;
-        });
-
-        findViewById(R.id.title_text).setOnClickListener(view -> help());
-        float density = getResources().getDisplayMetrics().density;
-        findViewById(R.id.activate_button).setOnClickListener(view -> showActivate());
-        ShapeDrawable oval = new ShapeDrawable(new RoundRectShape(new float[]{30 * density, 30 * density, 30 * density, 30 * density, 0, 0, 0, 0}, null, null));
-        oval.getPaint().setColor(getColor(isNight ? R.color.bgBlack : R.color.bgWhite));
-        linearLayout.setBackground(oval);
-        LayoutTransition transition = new LayoutTransition();
-        transition.setDuration(400L);
-        ObjectAnimator animator = ObjectAnimator.ofFloat(null, "scaleX", 0.0f, 1.0f);
-        transition.setAnimator(2, animator);
-        linearLayout.setLayoutTransition(transition);
-
-
-    }
-
-    private void showNotifyForeChangeHelp() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.notify_fore_change)
-                .setMessage(R.string.notify_fore_change_content)
-                .setNegativeButton(R.string.understand, null)
-                .show();
-    }
-
-    private void showIsKeepSwitchHelp() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.single_task)
-                .setMessage(R.string.keep_help_content)
-                .setNegativeButton(R.string.understand, null)
-                .show();
-    }
-
-
-    private void showNotificationHelp() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.enable_notification)
-                .setMessage(R.string.enable_notification_content)
-                .setNegativeButton(R.string.understand, null)
-                .show();
-    }
-
-    private void showFloatWindowHelp() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.enable_float_window)
-                .setMessage(R.string.enable_float_window_content)
-                .setNegativeButton(R.string.understand, null)
-                .show();
-    }
-
-    public void setButtonEnabled() {
-
-        Button button = findViewById(R.id.activate_button);
-        button.setText(getString(R.string.all_ok));
-        button.setTextColor(getColor(R.color.right));
-//        button.setOnLongClickListener(v -> {
-//             help();
-//            return true;
-//        });
-        button.setOnClickListener(view -> {
-            SharedPreferences sp = getSharedPreferences("s", 0);
-//            if (!sp.getBoolean("aware_tile", false)) {
-//                new AlertDialog.Builder(this)
-//                        .setTitle(R.string.aware_title_launch)
-//                        .setMessage(R.string.aware_title_launch_content)
-//                        .setNegativeButton(R.string.never_show_again, (dialog, which) -> sp.edit().putBoolean("aware_tile", true).apply())
-//                        .setPositiveButton(R.string.understand, null)
-//                        .show();
-//            }
-            if (isFPSWatchServiceRunning(this)) {
-                sendBroadcast(new Intent(FPSWatchService.EXIT_ACTION));
-            } else {
-                if (sp.getBoolean("enable_notification", true)) {
-                    if (!((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).areNotificationsEnabled()) {
-                        Toast.makeText(this, R.string.request_perm_notification, Toast.LENGTH_SHORT).show();
-                        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 0);
-                    } else {
-                        startForegroundService(new Intent(this, FPSWatchService.class));
-                    }
-                } else {
-                    if (!Settings.canDrawOverlays(MainActivity.this)) {
-                        Toast.makeText(this, R.string.request_perm_overlay, Toast.LENGTH_SHORT).show();
-                        startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
-                    } else {
-                        startService(new Intent(this, FPSWatchService.class));
-                    }
-                }
-            }
-        });
     }
 
     @Override
-    public void onBackPressed() {
-        finish();
+    protected void onStart() {
+        super.onStart();
+        FPSWatchService.observers.add(observer);
+        Records.observers.add(refreshHistory);
+        recent();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        render();
+    }
+
+    @Override
+    protected void onStop() {
+        FPSWatchService.observers.remove(observer);
+        Records.observers.remove(refreshHistory);
+        super.onStop();
     }
 
     @Override
     protected void onDestroy() {
-        if (isPermissionResultListenerRegistered) Shizuku.removeRequestPermissionResultListener(RL);
-        unregisterReceiver(mContentProviderBroadcastReceiver);
+        if (listening) Shizuku.removeRequestPermissionResultListener(permission);
+        unregisterReceiver(activated);
         super.onDestroy();
     }
 
-    @Override
-    public void onConfigurationChanged(Configuration newConfig) {
-        if (newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-            findViewById(R.id.left).setVisibility(View.VISIBLE);
-            findViewById(R.id.right).setVisibility(View.VISIBLE);
-        } else {
-            findViewById(R.id.left).setVisibility(View.GONE);
-            findViewById(R.id.right).setVisibility(View.GONE);
-        }
-        super.onConfigurationChanged(newConfig);
+    // The installed APK already contains the watcher dex; no writable dex copy is needed.
+    private String command() {
+        return "CLASSPATH='"
+                + getPackageResourcePath()
+                + "' nohup app_process / "
+                + Watch.class.getName()
+                + " >/dev/null 2>&1 </dev/null &";
     }
 
-
-    public void finish(View view) {
-        finish();
-    }
-
-    public void help() {
+    private void activate() {
         new AlertDialog.Builder(this)
-                .setTitle(R.string.help_title)
-                .setMessage(R.string.help_content)
-                .setNegativeButton(R.string.understand, null)
+                .setTitle("激活帧率计")
+                .setMessage("选择一种方式连接系统帧率服务。使用 ADB 时，在连接设备的电脑上执行复制的命令。重启设备后需重新激活。")
+                .setNeutralButton(
+                        "复制 ADB 命令",
+                        (d, w) -> {
+                            getSystemService(ClipboardManager.class)
+                                    .setPrimaryClip(
+                                            ClipData.newPlainText(
+                                                    "ADB", "adb shell \"" + command() + "\""));
+                            toast("已复制 ADB 命令");
+                        })
+                .setNegativeButton("Root", (d, w) -> launchShell(false))
+                .setPositiveButton(
+                        "Shizuku",
+                        (d, w) -> {
+                            try {
+                                if (!listening) {
+                                    Shizuku.addRequestPermissionResultListener(permission);
+                                    listening = true;
+                                }
+                                if (Shizuku.checkSelfPermission()
+                                        == PackageManager.PERMISSION_GRANTED) launchShell(true);
+                                else Shizuku.requestPermission(0);
+                            } catch (RuntimeException e) {
+                                toast(getString(R.string.shizuku_not_run));
+                            }
+                        })
                 .show();
     }
 
-    public void showActivate() {
-        unzipFiles();
-
-        String cmd = getAppopsCmd() +
-                getPmCmd() +
-                "export CLASSPATH=" + getExternalFilesDir(null).getAbsolutePath() + "/classes.dex;" +
-                "nohup app_process / " + Watch.class.getName() + " > /dev/null 2>&1 &";
-
-        AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this)
-                .setMessage(R.string.activate_steps)
-                .setTitle(R.string.need_activate)
-                .setNeutralButton(R.string.copy_cmd, (dialogInterface, i) -> {
-                    ((ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("c", "adb shell \"" + cmd +"\""));
-                    Toast.makeText(MainActivity.this, String.format(getString(R.string.cmd_copy_finish), cmd), Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton(R.string.by_root, (dialoginterface, i) -> {
-                    Process p;
-                    try {
-                        p = Runtime.getRuntime().exec("su");
-                        DataOutputStream o = new DataOutputStream(p.getOutputStream());
-                        o.writeBytes(cmd);
-                        o.flush();
-                        o.close();
-                    } catch (IOException ignored) {
-                        Toast.makeText(MainActivity.this, R.string.active_failed, Toast.LENGTH_SHORT).show();
-                    }
-                });
-        builder.setPositiveButton(R.string.by_shizuku, (dialogInterface, i) -> check());
-        builder.show();
-    }
-
-    private String getAppopsCmd() {
-
-        String[] permissionsToAllow = {
-                "RUN_IN_BACKGROUND",
-                "RUN_ANY_IN_BACKGROUND",
-                "SYSTEM_ALERT_WINDOW",
-                "QUERY_ALL_PACKAGES",
-        };
-
-        String packageName = getPackageName();
-        StringBuilder appopsCmdBuilder = new StringBuilder();
-        for (String permission : permissionsToAllow) {
-            appopsCmdBuilder.append("cmd appops set ")
-                    .append(packageName)
-                    .append(" ")
-                    .append(permission)
-                    .append(" allow;");
+    private void launchShell(boolean shizuku) {
+        try {
+            java.lang.Process p =
+                    shizuku
+                            ? Shizuku.newProcess(new String[] {"sh"}, null, null)
+                            : Runtime.getRuntime().exec("su");
+            try (DataOutputStream out = new DataOutputStream(p.getOutputStream())) {
+                out.writeBytes(command() + "\n");
+            }
+        } catch (IOException | RuntimeException e) {
+            toast(getString(R.string.active_failed));
         }
-        return appopsCmdBuilder.toString();
     }
-
-    private String getPmCmd() {
-
-        String[] permissionsToAllow = {
-                Manifest.permission.POST_NOTIFICATIONS,
-        };
-
-        String packageName = getPackageName();
-        StringBuilder appopsCmdBuilder = new StringBuilder();
-        for (String permission : permissionsToAllow) {
-            appopsCmdBuilder.append("pm grant ")
-                    .append(packageName)
-                    .append(" ")
-                    .append(permission)
-                    .append(";");
-        }
-        return appopsCmdBuilder.toString();
-    }
-
 }

@@ -59,7 +59,7 @@ android {
 }
 
 dependencies {
-//    implementation 'com.github.PhilJay:MPAndroidChart:v3.1.0'
+    testImplementation libs.junit
     implementation "dev.rikka.shizuku:api:13.1.0"
     implementation "dev.rikka.shizuku:provider:13.1.0"
     compileOnly project(":hiddenapi")

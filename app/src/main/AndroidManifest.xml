@@ -57,13 +57,13 @@
 
         <activity
             android:name=".ManageRecordActivity"
-            android:exported="true"
-            android:theme="@android:style/Theme.DeviceDefault.DayNight" />
+            android:exported="true" />
 
         <activity
+            android:name=".SettingsActivity" android:exported="false" />
+        <activity
             android:name=".RecordDetailActivity"
-            android:exported="true"
-            android:theme="@android:style/Theme.DeviceDefault.DayNight" />
+            android:exported="false" />
 
         <activity
             android:name=".StartWatchActivity"
