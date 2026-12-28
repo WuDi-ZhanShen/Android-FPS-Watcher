@@ -9,6 +9,7 @@ import android.app.ContentProviderHolder;
 import android.app.IActivityManager;
 import android.app.IActivityTaskManager;
 import android.app.ITaskStackListener;
+import android.app.TaskInfo;
 import android.app.TaskStackListener;
 import android.content.AttributionSource;
 import android.content.ComponentName;
@@ -16,8 +17,10 @@ import android.content.Context;
 import android.content.IContentProvider;
 import android.os.Binder;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.RemoteException;
 import android.os.ServiceManager;
 import android.system.Os;
 import android.view.IWindowManager;
@@ -25,18 +28,22 @@ import android.window.ITaskFpsCallback;
 
 import com.android.internal.statusbar.IStatusBarService;
 
+import java.util.List;
+
 
 public class Watch_A13 {
     public static final String SEND_BINDER_ACTION = "intent.FPSWatch.SendBinder";
     public static final String FPS_WATCHER = "FPS.Watcher";
     public static final String providerAuth = "FPS.Watcher.provider";
-    public static int currentWatchingTaskId = 0;
-    public static boolean isFpsCallBackRegistered = false;
-    public static String currentWatchingPackageName = "";
-    public static String currentWatchingClassName = "";
-    public static boolean isKeepWatching = false;
-    public static IFpsCallback iFpsCallback = null;
-    //    static public Intent intent = null;
+    private static Handler handler;
+    private static final Runnable REFRESH = Watch_A13::refreshTarget;
+    private static final int MAX_RETRIES = 3;
+    private static int retriesLeft;
+    private static int currentWatchingTaskId = -1;
+    private static String currentWatchingPackageName;
+    private static boolean followForeground;
+    private static IFpsCallback client;
+    private static ITaskFpsCallback fpsListener;
     public static IActivityTaskManager iActivityTaskManager = null;
     static public IActivityManager iActivityManager = null;
     static public IWindowManager iWindowManager = null;
@@ -45,36 +52,12 @@ public class Watch_A13 {
 
         @Override
         public String registerFpsWatch(IFpsCallback taskFpsCallback, boolean keep) {
-            iFpsCallback = taskFpsCallback;
-            isKeepWatching = keep;
-
-            if (isFpsCallBackRegistered) {
-                unregisterFpsCallback();
-            }
-
-            try {
-                ActivityTaskManager.RootTaskInfo rootTaskInfo = iActivityTaskManager.getFocusedRootTaskInfo();
-                if (rootTaskInfo == null) return null;
-
-                ComponentName topActivity = rootTaskInfo.topActivity;
-
-                if (topActivity == null) return null;
-
-                currentWatchingPackageName = topActivity.getPackageName();
-                currentWatchingClassName = topActivity.getClassName();
-                currentWatchingTaskId = rootTaskInfo.taskId;
-                registerFpsCallback(currentWatchingTaskId);
-                return currentWatchingPackageName;
-            } catch (Throwable e) {
-                e.printStackTrace();
-                return null;
-            }
+            return startWatching(taskFpsCallback, keep);
         }
 
         @Override
         public void unregisterFpsWatch(IFpsCallback taskFpsCallback) {
-            iFpsCallback = null;
-            unregisterFpsCallback();
+            stopWatching();
         }
 
         @Override
@@ -91,79 +74,167 @@ public class Watch_A13 {
             exitFPSWatch();
         }
     };
-    public static ITaskFpsCallback taskFpsCallback = new ITaskFpsCallback.Stub() {
-        @Override
-        public void onFpsReported(float fps) {
-            if (iFpsCallback != null) {
-                try {
-                    iFpsCallback.onFpsReported(fps);
-                } catch (Throwable e) {
-                    e.printStackTrace();
-                }
-            }
-        }
-    }; // Android 13+, API 33+
 
+    // Binder calls can race with task events. Guard registration state with the class
+    // lock and deliver notifications on the main looper, outside that lock.
+    private static synchronized String startWatching(IFpsCallback callback, boolean follow) {
+        stopWatching();
+        client = callback;
+        followForeground = follow;
+        if (!updateTarget()) scheduleRefresh();
+        return currentWatchingPackageName;
+    }
+
+    private static synchronized void stopWatching() {
+        handler.removeCallbacks(REFRESH);
+        client = null;
+        unregisterFpsCallback();
+    }
+
+    private static TaskInfo foregroundTask() throws RemoteException {
+        // A focused root may be a container (home, split screen). FPS belongs
+        // to the foreground leaf task, not necessarily to the root task ID.
+        try {
+            List<ActivityManager.RunningTaskInfo> tasks = ActivityTaskManager.getInstance().getTasks(1);
+            if (!tasks.isEmpty() && tasks.get(0).topActivity != null) return tasks.get(0);
+        } catch (LinkageError | RuntimeException unavailable) {
+            // Some framework builds only expose the original root-task query.
+        }
+        return iActivityTaskManager.getFocusedRootTaskInfo();
+    }
+
+    private static boolean updateTarget() {
+        try {
+            TaskInfo info = foregroundTask();
+            if (info == null || info.topActivity == null || info.taskId < 0) return false;
+            if (info.taskId != currentWatchingTaskId) {
+                unregisterFpsCallback();
+                ITaskFpsCallback listener = new ITaskFpsCallback.Stub() {
+                    @Override
+                    public void onFpsReported(float fps) {
+                        handler.post(() -> reportFps(this, fps));
+                    }
+                };
+                iWindowManager.registerTaskFpsCallback(info.taskId, listener);
+                fpsListener = listener;
+                currentWatchingTaskId = info.taskId;
+            }
+            currentWatchingPackageName = info.topActivity.getPackageName();
+            return true;
+        } catch (RemoteException | RuntimeException e) {
+            e.printStackTrace();
+            return false;
+        }
+    }
+
+    private static void reportFps(ITaskFpsCallback source, float fps) {
+        IFpsCallback callback;
+        synchronized (Watch_A13.class) {
+            if (source != fpsListener || client == null) return; // Late sample from the previous task.
+            callback = client;
+        }
+        try {
+            callback.onFpsReported(fps);
+        } catch (RemoteException e) {
+            disconnect(callback);
+        } catch (RuntimeException e) {
+            e.printStackTrace();
+        }
+    }
+
+    private static synchronized void disconnect(IFpsCallback callback) {
+        if (callback == client) stopWatching();
+    }
+
+    private static synchronized void scheduleRefresh() {
+        if (client == null || (!followForeground && fpsListener != null)) return;
+        // Focus, stack and move events often arrive in a burst, before getTasks settles.
+        retriesLeft = MAX_RETRIES;
+        if (!handler.hasCallbacks(REFRESH)) handler.postDelayed(REFRESH, 80);
+    }
+
+    private static void refreshTarget() {
+        IFpsCallback callback;
+        String packageName;
+        synchronized (Watch_A13.class) {
+            if (client == null || (!followForeground && fpsListener != null)) return;
+            if (!client.asBinder().isBinderAlive()) {
+                stopWatching();
+                return;
+            }
+            String previous = currentWatchingPackageName;
+            if (!updateTarget()) {
+                // No top activity during a transition: retry briefly, not forever when idle.
+                if (retriesLeft > 0) {
+                    retriesLeft--;
+                    handler.postDelayed(REFRESH, 250);
+                }
+                return;
+            }
+            packageName = currentWatchingPackageName;
+            if (packageName.equals(previous)) return;
+            callback = client;
+        }
+        try {
+            callback.onTargetTaskChanged(packageName);
+        } catch (RemoteException e) {
+            disconnect(callback);
+        } catch (RuntimeException e) {
+            e.printStackTrace();
+        }
+    }
+
+    private static void taskRemoved(int taskId) {
+        IFpsCallback callback;
+        synchronized (Watch_A13.class) {
+            if (client == null || taskId != currentWatchingTaskId) return;
+            if (followForeground) {
+                unregisterFpsCallback();
+                scheduleRefresh();
+                return;
+            }
+            callback = client;
+            stopWatching();
+        }
+        try {
+            callback.onTargetTaskRemoved();
+        } catch (RemoteException | RuntimeException e) {
+            e.printStackTrace();
+        }
+    }
 
     public static ITaskStackListener taskStackListener = new TaskStackListener() {
         @Override
         public void onTaskRemovalStarted(ActivityManager.RunningTaskInfo taskInfo) {
-            // 正常APP内退出会调用，划卡退出不会调用
-            if (taskInfo.taskId == currentWatchingTaskId) {
-
-                try {
-                    iWindowManager.unregisterTaskFpsCallback(taskFpsCallback);
-                    if (!isKeepWatching) iFpsCallback.onTargetTaskRemoved();
-                } catch (Throwable e) {
-                    e.printStackTrace();
-                }
-                currentWatchingTaskId = 0;
-            }
+            handler.post(() -> taskRemoved(taskInfo.taskId));
         }
 
         @Override
         public void onTaskRemoved(int taskId) {
-            // 正常APP内退出会调用，划卡退出也会调用
+            handler.post(() -> taskRemoved(taskId));
+        }
 
-            if (taskId == currentWatchingTaskId) {
-                try {
-                    iWindowManager.unregisterTaskFpsCallback(taskFpsCallback);
-                    if (!isKeepWatching) iFpsCallback.onTargetTaskRemoved();
-                } catch (Throwable e) {
-                    e.printStackTrace();
-                }
-                currentWatchingTaskId = 0;
-            }
+        @Override
+        public void onTaskFocusChanged(int taskId, boolean focused) {
+            if (focused) scheduleRefresh();
+        }
+
+        @Override
+        public void onTaskStackChanged() {
+            scheduleRefresh();
         }
 
         @Override
         public void onTaskMovedToFront(ActivityManager.RunningTaskInfo taskInfo) {
-            // 用于恢复FPS监测
-
-            ComponentName componentName = taskInfo.topActivity; // 或 taskInfo.baseActivity
-            if (componentName == null) return;
-            String packageName = componentName.getPackageName();
-
-            boolean isServiceRunning = iFpsCallback != null && iFpsCallback.asBinder().isBinderAlive();
-
-            if (isServiceRunning) {
-                if (isKeepWatching && taskInfo.taskId != currentWatchingTaskId) {
-                    unregisterFpsCallback();
-                    registerFpsCallback(taskInfo.taskId);
-                    try {
-                        iFpsCallback.onTargetTaskChanged(packageName);
-                    } catch (Throwable e) {
-                        iFpsCallback = null;
-                        e.printStackTrace();
-                    }
+            synchronized (Watch_A13.class) {
+                if (client != null && client.asBinder().isBinderAlive()) {
+                    scheduleRefresh();
                     return;
                 }
-                if (isFpsCallBackRegistered) return;
-
-                if (packageName.equals(currentWatchingPackageName)) {
-                    registerFpsCallback(taskInfo.taskId);
-                }
-            } else if (packageName.equals(FPS_WATCHER)) {
+                if (client != null) stopWatching();
+            }
+            ComponentName top = taskInfo.topActivity;
+            if (top != null && FPS_WATCHER.equals(top.getPackageName())) {
                 sendBinderToAppByContentProvider();
             }
         }
@@ -176,6 +247,7 @@ public class Watch_A13 {
             Looper.prepareMainLooper();
         }
 
+        handler = new Handler(Looper.getMainLooper());
         iActivityTaskManager = IActivityTaskManager.Stub.asInterface(ServiceManager.getService("activity_task"));
         iActivityManager = IActivityManager.Stub.asInterface(ServiceManager.getService(Context.ACTIVITY_SERVICE));
         iWindowManager = IWindowManager.Stub.asInterface(ServiceManager.getService(Context.WINDOW_SERVICE));
@@ -193,7 +265,7 @@ public class Watch_A13 {
     }
 
     private static void exitFPSWatch() {
-        unregisterFpsCallback();
+        stopWatching();
         try {
             iActivityTaskManager.unregisterTaskStackListener(taskStackListener);
         } catch (Throwable e) {
@@ -293,24 +365,15 @@ public class Watch_A13 {
 //            e.printStackTrace();
 //        }
 //    }
-    public static void registerFpsCallback(int taskId) {
-        if (isFpsCallBackRegistered) return;
+    private static void unregisterFpsCallback() {
+        ITaskFpsCallback listener = fpsListener;
+        fpsListener = null;
+        currentWatchingTaskId = -1;
+        currentWatchingPackageName = null;
+        if (listener == null) return;
         try {
-            iWindowManager.registerTaskFpsCallback(taskId, taskFpsCallback);
-            currentWatchingTaskId = taskId;
-            isFpsCallBackRegistered = true;
-        } catch (Throwable e) {
-            e.printStackTrace();
-        }
-    }
-
-    public static void unregisterFpsCallback() {
-        if (!isFpsCallBackRegistered) return;
-        isFpsCallBackRegistered = false;
-        currentWatchingTaskId = 0;
-        try {
-            iWindowManager.unregisterTaskFpsCallback(taskFpsCallback);
-        } catch (Throwable e) {
+            iWindowManager.unregisterTaskFpsCallback(listener);
+        } catch (RemoteException | RuntimeException e) {
             e.printStackTrace();
         }
     }

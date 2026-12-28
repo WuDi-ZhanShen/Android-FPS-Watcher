@@ -3,7 +3,17 @@ package android.app;
 import android.os.Parcel;
 import android.os.Parcelable;
 
+import java.util.List;
+
 public class ActivityTaskManager {
+
+    public static ActivityTaskManager getInstance() {
+        throw new UnsupportedOperationException();
+    }
+
+    public List<ActivityManager.RunningTaskInfo> getTasks(int maxNum) {
+        throw new UnsupportedOperationException();
+    }
 
     public static class RootTaskInfo extends TaskInfo implements Parcelable {
 
