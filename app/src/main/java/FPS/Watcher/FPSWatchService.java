@@ -35,6 +35,8 @@ public class FPSWatchService extends Service {
     private String recordTarget;
     private FpsSeries record;
     private IBinder remote;
+    private ShizukuSession shizuku;
+    private final Runnable connectionTimeout = this::connectionFailed;
     private boolean closing;
     private int writes;
     String target, label = "等待前台应用";
@@ -45,7 +47,12 @@ public class FPSWatchService extends Service {
     private String launcher;
 
     static boolean activated() {
-        return MyProvider.binder != null && MyProvider.binder.pingBinder();
+        return standaloneBinder() != null || ShizukuSession.authorized();
+    }
+
+    private static IBinder standaloneBinder() {
+        IBinder binder = MyProvider.binder;
+        return binder != null && binder.pingBinder() ? binder : null;
     }
 
     boolean recording() {
@@ -70,15 +77,14 @@ public class FPSWatchService extends Service {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
-    private final IBinder.DeathRecipient died =
-            () ->
-                    main.post(
-                            () -> {
-                                if (active == this && !activated()) {
-                                    toast("监测连接已断开，请重新激活");
-                                    stopSession();
-                                }
-                            });
+    private final IBinder.DeathRecipient died = () -> main.post(this::connectionFailed);
+
+    private void connectionFailed() {
+        if (closing || active != this) return;
+        toast(shizuku == null ? "监测连接不可用，请重新激活" : "采样服务不可用，请检查 Shizuku 运行状态和授权");
+        stopSession();
+    }
+
     private final IFpsCallback callback =
             new IFpsCallback.Stub() {
                 @Override
@@ -125,20 +131,21 @@ public class FPSWatchService extends Service {
                 target = null;
                 label = "请打开目标应用";
                 live = new FpsSeries();
-                main.post(this::connect);
+                main.post(this::registerTarget);
                 render();
             }
             return;
         }
         if (waiting) {
             waiting = false;
-            if (recording() && record.size() == 0) {
-                recordStart = SystemClock.elapsedRealtime();
-                recordTarget = name;
-            }
-            main.post(this::connect);
+            main.post(this::registerTarget);
         }
         if (name.equals(target)) return;
+        // A recording may have started before the asynchronous Shizuku bind completed.
+        if (target == null && recording() && record.size() == 0) {
+            recordStart = SystemClock.elapsedRealtime();
+            recordTarget = name;
+        }
         target = name;
         label = Records.label(this, name);
         live = new FpsSeries();
@@ -150,32 +157,63 @@ public class FPSWatchService extends Service {
         render();
     }
 
-    private void connect() {
-        if (closing || !activated()) return;
+    private void attach(IBinder binder) {
+        if (closing || remote != null) return;
+        if (binder == null) {
+            connectionFailed();
+            return;
+        }
+        main.removeCallbacks(connectionTimeout);
         try {
-            if (remote != MyProvider.binder) {
-                if (remote != null) remote.unlinkToDeath(died, 0);
-                remote = MyProvider.binder;
-                remote.linkToDeath(died, 0);
-            }
-            String name =
-                    MyProvider.myAidlInterface.registerFpsWatch(callback, following || waiting);
-            setTarget(name);
+            binder.linkToDeath(died, 0);
+            remote = binder;
+            label = "等待前台应用";
+            registerTarget();
+        } catch (RemoteException e) {
+            connectionFailed();
+        }
+    }
+
+    private void connect() {
+        if (closing) return;
+        IBinder standalone = standaloneBinder();
+        if (standalone != null) {
+            attach(standalone);
+        } else if (ShizukuSession.authorized()) {
+            label = "正在连接 Shizuku";
+            shizuku = new ShizukuSession(this, this::attach, this::connectionFailed);
+            main.postDelayed(connectionTimeout, 10000);
             try {
-                MyProvider.myAidlInterface.collapseNotificationPanels();
+                shizuku.bind();
+            } catch (RuntimeException e) {
+                connectionFailed();
+            }
+        } else {
+            // An ADB/Root watcher may still be delivering its binder via MyProvider.
+            main.postDelayed(connectionTimeout, 2000);
+        }
+    }
+
+    private void registerTarget() {
+        // If a mode change occurs during binding, attach() will use the latest flags.
+        if (closing || remote == null) return;
+        IMyAidlInterface monitor = IMyAidlInterface.Stub.asInterface(remote);
+        try {
+            setTarget(monitor.registerFpsWatch(callback, following || waiting));
+            try {
+                monitor.collapseNotificationPanels();
             } catch (RemoteException | SecurityException ignored) {
                 /* Monitoring is already connected. */
             }
-        } catch (RemoteException e) {
-            toast("监测服务不可用，请重新激活");
-            stopSession();
+        } catch (RemoteException | SecurityException e) {
+            connectionFailed();
         }
     }
 
     void toggleMode() {
         following = !following;
         waiting = false;
-        connect();
+        registerTarget();
         render();
     }
 
@@ -188,7 +226,9 @@ public class FPSWatchService extends Service {
                     else if (TOGGLE_RECORD.equals(i.getAction())) toggleRecord();
                     else if (START_RECORD_ACTION.equals(i.getAction()) && !recording())
                         toggleRecord();
-                    else if (MyProvider.ACTION_BINDER_RECEIVED.equals(i.getAction())) connect();
+                    else if (MyProvider.ACTION_BINDER_RECEIVED.equals(i.getAction())
+                            && remote == null
+                            && shizuku == null) attach(standaloneBinder());
                 }
             };
     private final SharedPreferences.OnSharedPreferenceChangeListener changed =
@@ -220,16 +260,7 @@ public class FPSWatchService extends Service {
         else registerReceiver(receiver, filter);
         prefs.registerOnSharedPreferenceChangeListener(changed);
         configureOutputs();
-        if (activated()) connect();
-        else
-            main.postDelayed(
-                    () -> {
-                        if (!closing && remote == null) {
-                            toast(getString(R.string.activate_first));
-                            stopSession();
-                        }
-                    },
-                    2000);
+        connect();
         notifyUi();
     }
 
@@ -380,6 +411,7 @@ public class FPSWatchService extends Service {
     }
 
     private void detach() {
+        main.removeCallbacks(connectionTimeout);
         if (overlay != null) {
             overlay.dispose();
             overlay = null;
@@ -391,6 +423,10 @@ public class FPSWatchService extends Service {
             } catch (RemoteException | NoSuchElementException ignored) {
             }
             remote = null;
+        }
+        if (shizuku != null) {
+            shizuku.close();
+            shizuku = null;
         }
     }
 

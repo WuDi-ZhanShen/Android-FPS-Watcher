@@ -10,24 +10,29 @@ android {
         applicationId "FPS.Watcher"
         minSdk 31
         targetSdk 35
-        versionCode 10
-        versionName "10"
+        versionCode 11
+        versionName "11"
         multiDexEnabled false
 
     }
 
+    // Keep signing credentials outside the repository. CI can use environment variables.
+    def signingValue = { name -> providers.gradleProperty(name).orElse(providers.environmentVariable(name)).orNull }
+    def releaseStore = signingValue('FPS_RELEASE_STORE_FILE')
     signingConfigs {
         release {
-            storeFile file('D:\\key.keystore') // Keystore文件的路径
-            storePassword 'wewewe' // Keystore密码
-            keyAlias 'key0' // Key别名
-            keyPassword 'wewewe' // Key密码
+            if (releaseStore) {
+                storeFile file(releaseStore)
+                storePassword signingValue('FPS_RELEASE_STORE_PASSWORD')
+                keyAlias signingValue('FPS_RELEASE_KEY_ALIAS')
+                keyPassword signingValue('FPS_RELEASE_KEY_PASSWORD')
+            }
         }
     }
     buildTypes {
         release {
             shrinkResources false
-            signingConfig signingConfigs.release
+            if (releaseStore) signingConfig signingConfigs.release
             minifyEnabled false
         }
     }
@@ -39,7 +44,7 @@ android {
                 // 获取输出文件路径
                 def outputFile = output.outputFile
                 // 创建新的 APK 文件名
-                def newFileName = "${appLabel}_v${appVersion}.Apk"
+                def newFileName = "${appLabel}_v${appVersion}.apk"
                 // 修改文件名
                 output.outputFileName = newFileName
             }

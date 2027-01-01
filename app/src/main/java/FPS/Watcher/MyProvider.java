@@ -17,8 +17,7 @@ public class MyProvider extends ContentProvider {
     public static final String EXTRA_BINDER = "FPS.Watcher.intent.extra.BINDER";
     public static final String EXTRA_KEEP_ALIVE = "FPS.Watcher.intent.extra.KEEP_ALIVE";
     public static final String ACTION_BINDER_RECEIVED = "FPS.Watcher.action.BINDER_RECEIVED";
-    public static IBinder binder = null;
-    public static IMyAidlInterface myAidlInterface = null;
+    public static volatile IBinder binder;
     public static final String METHOD_SEND_BINDER = "sendBinder";
     public static final String METHOD_GET_BINDER = "getBinder";
 
@@ -77,7 +76,6 @@ public class MyProvider extends ContentProvider {
 //        Log.d(TAG, "binder received");
 
         binder = container.binder;
-        myAidlInterface = IMyAidlInterface.Stub.asInterface(binder);
 
         getContext().sendBroadcast(new Intent(ACTION_BINDER_RECEIVED).setPackage(getContext().getPackageName()));
     }

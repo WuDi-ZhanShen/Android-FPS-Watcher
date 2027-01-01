@@ -30,9 +30,11 @@ public class MainActivity extends Activity {
                     render();
                 }
             };
+    private final Shizuku.OnBinderReceivedListener shizukuReady = this::render;
+    private final Shizuku.OnBinderDeadListener shizukuStopped = this::render;
     private final Shizuku.OnRequestPermissionResultListener permission =
             (code, result) -> {
-                if (result == PackageManager.PERMISSION_GRANTED) launchShell(true);
+                if (result == PackageManager.PERMISSION_GRANTED) render();
                 else toast("未获得 Shizuku 授权");
             };
 
@@ -164,7 +166,7 @@ public class MainActivity extends Activity {
 
     private void render() {
         FPSWatchService session = FPSWatchService.active;
-        boolean ready = FPSWatchService.activated(), running = session != null;
+        boolean running = session != null, ready = running || FPSWatchService.activated();
         boolean recording = running && session.recording();
         boolean follow = running ? session.following : prefs.getBoolean("is_keep", true);
         state.setText(recording ? "●  录制中" : running ? "●  监测中" : ready ? "●  已就绪" : "○  未激活");
@@ -255,6 +257,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        Shizuku.addBinderReceivedListener(shizukuReady);
+        Shizuku.addBinderDeadListener(shizukuStopped);
         FPSWatchService.observers.add(observer);
         Records.observers.add(refreshHistory);
         recent();
@@ -268,6 +272,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        Shizuku.removeBinderReceivedListener(shizukuReady);
+        Shizuku.removeBinderDeadListener(shizukuStopped);
         FPSWatchService.observers.remove(observer);
         Records.observers.remove(refreshHistory);
         super.onStop();
@@ -292,7 +298,7 @@ public class MainActivity extends Activity {
     private void activate() {
         new AlertDialog.Builder(this)
                 .setTitle("激活帧率计")
-                .setMessage("选择一种方式连接系统帧率服务。使用 ADB 时，在连接设备的电脑上执行复制的命令。重启设备后需重新激活。")
+                .setMessage("Shizuku 授权后仅在监测时启动采样服务，停止监测即释放。使用 ADB 时，请在电脑上执行复制的命令。")
                 .setNeutralButton(
                         "复制 ADB 命令",
                         (d, w) -> {
@@ -302,7 +308,7 @@ public class MainActivity extends Activity {
                                                     "ADB", "adb shell \"" + command() + "\""));
                             toast("已复制 ADB 命令");
                         })
-                .setNegativeButton("Root", (d, w) -> launchShell(false))
+                .setNegativeButton("Root", (d, w) -> launchRoot())
                 .setPositiveButton(
                         "Shizuku",
                         (d, w) -> {
@@ -312,7 +318,7 @@ public class MainActivity extends Activity {
                                     listening = true;
                                 }
                                 if (Shizuku.checkSelfPermission()
-                                        == PackageManager.PERMISSION_GRANTED) launchShell(true);
+                                        == PackageManager.PERMISSION_GRANTED) render();
                                 else Shizuku.requestPermission(0);
                             } catch (RuntimeException e) {
                                 toast(getString(R.string.shizuku_not_run));
@@ -321,12 +327,9 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private void launchShell(boolean shizuku) {
+    private void launchRoot() {
         try {
-            java.lang.Process p =
-                    shizuku
-                            ? Shizuku.newProcess(new String[] {"sh"}, null, null)
-                            : Runtime.getRuntime().exec("su");
+            java.lang.Process p = Runtime.getRuntime().exec("su");
             try (DataOutputStream out = new DataOutputStream(p.getOutputStream())) {
                 out.writeBytes(command() + "\n");
             }

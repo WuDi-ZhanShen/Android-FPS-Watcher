@@ -48,7 +48,7 @@ public class Watch_A13 {
     static public IActivityManager iActivityManager = null;
     static public IWindowManager iWindowManager = null;
     static public IStatusBarService iStatusBarManager = null;
-    public static IBinder iMyAidlInterface = new IMyAidlInterface.Stub() {
+    private static final IMyAidlInterface.Stub iMyAidlInterface = new IMyAidlInterface.Stub() {
 
         @Override
         public String registerFpsWatch(IFpsCallback taskFpsCallback, boolean keep) {
@@ -247,21 +247,26 @@ public class Watch_A13 {
             Looper.prepareMainLooper();
         }
 
-        handler = new Handler(Looper.getMainLooper());
-        iActivityTaskManager = IActivityTaskManager.Stub.asInterface(ServiceManager.getService("activity_task"));
         iActivityManager = IActivityManager.Stub.asInterface(ServiceManager.getService(Context.ACTIVITY_SERVICE));
-        iWindowManager = IWindowManager.Stub.asInterface(ServiceManager.getService(Context.WINDOW_SERVICE));
-        iStatusBarManager = IStatusBarService.Stub.asInterface(ServiceManager.getService(Context.STATUS_BAR_SERVICE));
-        sendBinderToAppByContentProvider();
-//        sendBinderToAppByStickyBroadcast();
         try {
-            iActivityTaskManager.registerTaskStackListener(taskStackListener);
-        } catch (Throwable e) {
-            e.printStackTrace();
+            openMonitor();
+        } catch (RemoteException e) {
+            throw new IllegalStateException("Cannot listen for foreground tasks", e);
         }
+        sendBinderToAppByContentProvider();
         Runtime.getRuntime().addShutdownHook(new Thread(Watch_A13::exitFPSWatch));
         Looper.loop();
         exitFPSWatch();
+    }
+
+    // The Shizuku process already has a looper and a direct Binder connection to the UI.
+    static IMyAidlInterface openMonitor() throws RemoteException {
+        handler = new Handler(Looper.getMainLooper());
+        iActivityTaskManager = IActivityTaskManager.Stub.asInterface(ServiceManager.getService("activity_task"));
+        iWindowManager = IWindowManager.Stub.asInterface(ServiceManager.getService(Context.WINDOW_SERVICE));
+        iStatusBarManager = IStatusBarService.Stub.asInterface(ServiceManager.getService(Context.STATUS_BAR_SERVICE));
+        iActivityTaskManager.registerTaskStackListener(taskStackListener);
+        return iMyAidlInterface;
     }
 
     private static void exitFPSWatch() {
@@ -275,6 +280,7 @@ public class Watch_A13 {
 
 
     private static void sendBinderToAppByContentProvider() {
+        if (iActivityManager == null) return; // Only the standalone ADB/Root daemon reconnects this way.
 
         IBinder token = new Binder();
 
